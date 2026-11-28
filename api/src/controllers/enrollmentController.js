@@ -18,6 +18,10 @@ import {
 import { recoverPaymentAttempt } from '../utils/paymentAttemptRecovery.js';
 import { matchesInstallmentSelection } from '../utils/paymentTerms.js';
 import {
+    getPaymentStatusMessage,
+    normalizePaymentStatusDetail
+} from '../utils/paymentStatusMessages.js';
+import {
     PaymentLockUnavailableError,
     withEnrollmentPaymentLock
 } from '../utils/paymentLocks.js';
@@ -82,6 +86,23 @@ export const getInstallments = async (req, res) => {
 
 function cents(amount) {
     return Math.round(Number(amount) * 100);
+}
+
+function getPaymentStatusFields(status, statusDetail) {
+    const normalizedDetail = normalizePaymentStatusDetail(statusDetail);
+    return {
+        statusDetail: normalizedDetail,
+        message: getPaymentStatusMessage(status, normalizedDetail)
+    };
+}
+
+function getErrorStatusDetail(error) {
+    return normalizePaymentStatusDetail(
+        error?.status_detail ||
+        error?.cause?.status_detail ||
+        error?.response?.body?.status_detail ||
+        error?.response?.status_detail
+    );
 }
 
 function hashPaymentIdentifier(type, value) {
@@ -273,11 +294,18 @@ async function processEnrollment(req, res, database, postCommitActions, paymentO
                         sameIntent,
                         paymentStatus: existingPayment.status
                     });
+                    const statusFields = getPaymentStatusFields(existingPayment.status, existingPayment.status_detail);
+                    console.info('[createEnrollment] Motivo do estado da cobrança retomada:', {
+                        requestId,
+                        paymentId: alunoExistente.paymentId,
+                        paymentStatus: existingPayment.status,
+                        statusDetail: statusFields.statusDetail
+                    });
                     return res.status(200).json({
                         resume: true,
                         paymentId: alunoExistente.paymentId,
                         status: existingPayment.status,
-                        statusDetail: existingPayment.status_detail,
+                        ...statusFields,
                         valor: existingPayment.transaction_amount ?? amount,
                         paymentMethod: previousPaymentMethod,
                         payment: {
@@ -390,7 +418,7 @@ async function processEnrollment(req, res, database, postCommitActions, paymentO
                 attemptId: attempt.id,
                 previousStatus: attempt.status
             });
-            paymentOperation.value = { attempt, enrollment, recover: true };
+            paymentOperation.value = { attempt, enrollment, recover: true, requestId };
             return;
         } else {
             const enrollmentData = {
@@ -452,7 +480,7 @@ async function processEnrollment(req, res, database, postCommitActions, paymentO
                 requestId,
                 attemptId: attempt.id
             });
-            paymentOperation.value = { attempt, enrollment, paymentData, recover: false };
+            paymentOperation.value = { attempt, enrollment, paymentData, recover: false, requestId };
             return;
         }
         throw new Error('A preparação da tentativa de pagamento não produziu uma operação.');
@@ -493,6 +521,14 @@ async function completePaymentAttempt(operation, postCommitActions) {
         });
 
         if (mpResponse.status === 'rejected') {
+            const statusFields = getPaymentStatusFields(mpResponse.status, mpResponse.status_detail);
+            console.warn('[createEnrollment] Pagamento recusado:', {
+                requestId: operation.requestId || null,
+                attemptId: attempt.id,
+                paymentId: activePaymentId,
+                paymentStatus: mpResponse.status,
+                statusDetail: statusFields.statusDetail
+            });
             await prisma.enrollment.update({
                 where: { id: enrollment.id },
                 data: { status: 'REJECTED' }
@@ -503,7 +539,10 @@ async function completePaymentAttempt(operation, postCommitActions) {
             });
             return {
                 status: 400,
-                body: { error: 'Pagamento rejeitado pelo banco. Verifique os dados ou limite.' }
+                body: {
+                    error: statusFields.message,
+                    ...statusFields
+                }
             };
         }
 
@@ -573,12 +612,21 @@ async function completePaymentAttempt(operation, postCommitActions) {
             });
         }
 
+        const statusFields = getPaymentStatusFields(mpResponse.status, mpResponse.status_detail);
+        console.info('[createEnrollment] Estado do pagamento recebido:', {
+            requestId: operation.requestId || null,
+            attemptId: attempt.id,
+            paymentId: activePaymentId,
+            paymentStatus: mpResponse.status,
+            statusDetail: statusFields.statusDetail
+        });
         return {
             status: 201,
             body: {
                 success: true,
                 paymentId: activePaymentId,
                 status: mpResponse.status,
+                ...statusFields,
                 valor: attempt.amount,
                 paymentMethod: attempt.paymentMethod,
                 payment: {
@@ -588,7 +636,15 @@ async function completePaymentAttempt(operation, postCommitActions) {
             }
         };
     } catch (error) {
-        console.error('[createEnrollment] Erro ao processar tentativa de pagamento:', error.code || error.message);
+        const statusDetail = getErrorStatusDetail(error);
+        console.error('[createEnrollment] Erro ao processar tentativa de pagamento:', {
+            requestId: operation.requestId || null,
+            attemptId: attempt.id,
+            paymentId: activePaymentId,
+            errorCode: error.code || null,
+            statusDetail,
+            errorMessage: error.message || null
+        });
         try {
             await prisma.paymentAttempt.update({
                 where: { id: attempt.id },
@@ -613,10 +669,12 @@ async function completePaymentAttempt(operation, postCommitActions) {
             }
         }
 
+        const statusFields = getPaymentStatusFields('unknown', statusDetail);
         return {
             status: 503,
             body: {
-                error: 'Não foi possível confirmar o resultado do pagamento. A tentativa foi preservada para reconciliação; não tente pagar novamente nem faça outro pagamento.'
+                error: statusFields.message,
+                ...statusFields
             }
         };
     }
@@ -700,14 +758,25 @@ export const createEnrollment = async (req, res) => {
 };
 
 export const checkPaymentStatus = async (req, res) => {
+    const requestId = createCheckoutRequestId(req.query.requestId);
     try {
         const { id } = req.params;
         const enrollment = await prisma.enrollment.findFirst({ where: { paymentId: id } });
         if (!enrollment) {
-            return res.status(404).json({ status: 'not_current_payment' });
+            const statusFields = getPaymentStatusFields('not_current_payment');
+            console.warn('[checkPaymentStatus] Cobrança não vinculada:', { requestId, paymentId: id });
+            return res.status(404).json({ requestId, status: 'not_current_payment', ...statusFields });
         }
 
         const paymentInfo = await new Payment(client).get({ id });
+        const statusFields = getPaymentStatusFields(paymentInfo.status, paymentInfo.status_detail);
+        console.info('[checkPaymentStatus] Estado consultado:', {
+            requestId,
+            paymentId: id,
+            enrollmentId: enrollment.id,
+            paymentStatus: paymentInfo.status,
+            statusDetail: statusFields.statusDetail
+        });
         if (paymentInfo.status !== 'approved') {
             if (isTerminalPaymentStatus(paymentInfo.status)) {
                 await prisma.paymentAttempt.updateMany({
@@ -715,7 +784,7 @@ export const checkPaymentStatus = async (req, res) => {
                     data: { status: getPaymentAttemptStatus(paymentInfo.status) }
                 });
             }
-            return res.json({ status: paymentInfo.status });
+            return res.json({ requestId, status: paymentInfo.status, ...statusFields });
         }
 
         const transactionAmountMatches =
@@ -747,20 +816,23 @@ export const checkPaymentStatus = async (req, res) => {
                         where: { paymentId: id },
                         data: { status: 'REFUNDED' }
                     });
-                    return res.status(409).json({ status: 'amount_mismatch' });
+                    const mismatchFields = getPaymentStatusFields('amount_mismatch');
+                    return res.status(409).json({ requestId, status: 'amount_mismatch', ...mismatchFields });
                 }
                 await prisma.paymentAttempt.updateMany({
                     where: { paymentId: id },
                     data: { status: 'REFUND_PENDING' }
                 });
-                return res.status(202).json({ status: 'refund_pending' });
+                const refundFields = getPaymentStatusFields('refund_pending');
+                return res.status(202).json({ requestId, status: 'refund_pending', ...refundFields });
             } catch (error) {
                 console.error('[checkPaymentStatus] Falha ao estornar pagamento divergente:', error.code || error.message);
                 await prisma.paymentAttempt.updateMany({
                     where: { paymentId: id },
                     data: { status: 'REFUND_PENDING' }
                 });
-                return res.status(502).json({ status: 'refund_pending', error: 'Não foi possível confirmar o estorno da cobrança divergente.' });
+                const refundFields = getPaymentStatusFields('refund_pending');
+                return res.status(502).json({ requestId, status: 'refund_pending', ...refundFields, error: 'Não foi possível confirmar o estorno da cobrança divergente.' });
             }
         }
 
@@ -769,7 +841,7 @@ export const checkPaymentStatus = async (req, res) => {
             data: { status: 'APPROVED' }
         });
         if (['PAID', 'ADMIN'].includes(enrollment.status)) {
-            return res.json({ status: 'approved', message: 'Pagamento já processado.' });
+            return res.json({ requestId, status: 'approved', statusDetail: null, message: 'Pagamento já processado.' });
         }
 
         await prisma.enrollment.update({
@@ -782,10 +854,18 @@ export const checkPaymentStatus = async (req, res) => {
             console.error('[checkPaymentStatus] Pagamento aprovado, mas o e-mail não foi enviado:', error.message);
         }
 
-        return res.json({ status: 'approved', message: 'Matrícula confirmada.' });
+        return res.json({ requestId, status: 'approved', statusDetail: null, message: 'Matrícula confirmada.' });
     } catch (error) {
-        console.error('[checkPaymentStatus] Erro ao consultar pagamento:', error.code || error.message);
-        return res.status(500).json({ error: 'Erro ao consultar pagamento.' });
+        const statusDetail = getErrorStatusDetail(error);
+        console.error('[checkPaymentStatus] Erro ao consultar pagamento:', {
+            requestId,
+            paymentId: req.params.id,
+            errorCode: error.code || null,
+            statusDetail,
+            errorMessage: error.message || null
+        });
+        const statusFields = getPaymentStatusFields('unknown', statusDetail);
+        return res.status(500).json({ requestId, status: 'unknown', ...statusFields, error: 'Erro ao consultar pagamento.' });
     }
 };
 

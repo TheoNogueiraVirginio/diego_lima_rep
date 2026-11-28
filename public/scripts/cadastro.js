@@ -645,17 +645,18 @@ async function enviarParaBackend(payload, pendingChoiceRetry = false) {
 function mostrarStatusCartao(resultado) {
     const qrBox = document.querySelector('.qr-placeholder');
     const prefix = resultado.resume ? 'Cobrança anterior localizada. ' : '';
-    qrBox.textContent = `${prefix}Pagamento no cartão ${resultado.status === 'approved' ? 'aprovado' : 'em processamento'}: ${resultado.status || 'aguardando confirmação'}.`;
+    const statusMessage = resultado.message || `Pagamento no cartão ${resultado.status === 'approved' ? 'aprovado' : 'em processamento'}: ${resultado.status || 'aguardando confirmação'}.`;
+    qrBox.textContent = `${prefix}${statusMessage}`;
     qrBox.style.opacity = '1';
     qrBox.style.border = '2px solid #39ff14';
-    setCheckoutFeedback('A cobrança está sendo acompanhada no painel de status.' + checkoutReference(resultado.requestId), 'status');
+    setCheckoutFeedback(statusMessage + ' A cobrança está sendo acompanhada no painel de status.' + checkoutReference(resultado.requestId), 'status');
 
     if (resultado.paymentId && resultado.status !== 'approved') {
-        startPaymentPolling(resultado.paymentId);
+        startPaymentPolling(resultado.paymentId, resultado.requestId);
     }
 }
 
-function startPaymentPolling(paymentId) {
+function startPaymentPolling(paymentId, requestId) {
     if (intervaloVerificacao) clearInterval(intervaloVerificacao);
     let checking = false;
 
@@ -663,7 +664,10 @@ function startPaymentPolling(paymentId) {
         if (checking) return;
         checking = true;
         try {
-            const response = await fetch(`${API_BASE_URL}/api/enrollment/status/${encodeURIComponent(paymentId)}`);
+            const params = new URLSearchParams();
+            if (requestId) params.set('requestId', requestId);
+            const statusUrl = `${API_BASE_URL}/api/enrollment/status/${encodeURIComponent(paymentId)}${params.size ? `?${params}` : ''}`;
+            const response = await fetch(statusUrl);
             const statusResult = await response.json();
             if (statusResult.status === 'approved') {
                 clearInterval(intervaloVerificacao);
@@ -673,13 +677,20 @@ function startPaymentPolling(paymentId) {
             } else if (['rejected', 'cancelled', 'refunded', 'amount_mismatch', 'not_current_payment'].includes(statusResult.status)) {
                 clearInterval(intervaloVerificacao);
                 intervaloVerificacao = null;
-                document.querySelector('.qr-placeholder').textContent =
-                    statusResult.status === 'amount_mismatch'
-                        ? 'O valor do pagamento não corresponde ao preço informado. Entre em contato com o suporte.'
-                        : 'Esta tentativa de pagamento foi encerrada. Você pode iniciar uma nova tentativa.';
+                const terminalMessage = statusResult.message || 'Esta tentativa de pagamento foi encerrada.';
+                document.querySelector('.qr-placeholder').textContent = terminalMessage;
+                setCheckoutFeedback(terminalMessage + checkoutReference(statusResult.requestId || requestId), 'message');
+            } else if (!response.ok) {
+                clearInterval(intervaloVerificacao);
+                intervaloVerificacao = null;
+                const queryMessage = statusResult.message || statusResult.error || 'Não foi possível confirmar a cobrança.';
+                setCheckoutFeedback(queryMessage + ' Não tente pagar novamente agora; aguarde a reconciliação ou contate o suporte.' + checkoutReference(statusResult.requestId || requestId), 'message');
+            } else if (statusResult.message) {
+                setCheckoutFeedback(statusResult.message + checkoutReference(statusResult.requestId || requestId), 'status');
             }
         } catch (error) {
             console.error('Erro ao verificar status do pagamento:', error);
+            setCheckoutFeedback('Não foi possível consultar a atualização da cobrança. Não tente pagar novamente agora; aguarde a reconciliação ou contate o suporte.' + checkoutReference(requestId), 'message');
         } finally {
             checking = false;
         }
@@ -701,9 +712,10 @@ function mostrarPix(resultado) {
     `;
     qrBox.style.opacity = "1";
     qrBox.style.border = "2px solid #39ff14";
-    setCheckoutFeedback('O pagamento Pix está disponível no painel de status.' + checkoutReference(resultado.requestId), 'status');
+    const pixMessage = resultado.message || 'O pagamento Pix está disponível no painel de status.';
+    setCheckoutFeedback(pixMessage + ' A cobrança está sendo acompanhada no painel de status.' + checkoutReference(resultado.requestId), 'status');
 
-    startPaymentPolling(paymentId);
+    startPaymentPolling(paymentId, resultado.requestId);
 }
 
 
