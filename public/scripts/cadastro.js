@@ -14,6 +14,24 @@ let installmentRequestId = 0;
 let intervaloVerificacao = null;
 let submissionInProgress = false;
 
+function createCheckoutRequestId() {
+    return globalThis.crypto?.randomUUID?.() || `checkout-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+function checkoutReference(requestId) {
+    return requestId ? ` Referência: ${requestId}.` : '';
+}
+
+function setCheckoutFeedback(message, scrollTarget = null) {
+    const feedback = document.getElementById('checkout-feedback');
+    if (feedback) feedback.textContent = message;
+    if (scrollTarget === 'status') {
+        document.querySelector('.payment-box')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    } else if (scrollTarget === 'message') {
+        feedback?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+}
+
 // --- PREÇOS LOCAIS (mesmas regras do backend) ---
 const FRONT_PRECOS = {
     TIER_4: { COM: 999.90, SEM: 559.90 }
@@ -272,10 +290,9 @@ document.getElementById('cardNumber').addEventListener('input', () => {
     installmentRefreshTimer = setTimeout(refreshCardInstallments, 250);
 });
 
-// --- Modal de confirmação customizada (retorna Promise<boolean>) ---
-function showConfirmModal(message) {
+// --- Escolha explícita para uma cobrança pendente ---
+function showPendingPaymentModal() {
     return new Promise((resolve) => {
-        // Overlay
         const overlay = document.createElement('div');
         overlay.style.position = 'fixed';
         overlay.style.left = '0';
@@ -297,51 +314,64 @@ function showConfirmModal(message) {
         box.style.boxShadow = '0 10px 30px rgba(0,0,0,0.7)';
         box.style.color = '#fff';
         box.style.textAlign = 'center';
+        box.setAttribute('role', 'dialog');
+        box.setAttribute('aria-modal', 'true');
+        box.setAttribute('aria-labelledby', 'pending-payment-title');
+
+        const title = document.createElement('h2');
+        title.id = 'pending-payment-title';
+        title.innerText = 'Cobrança pendente encontrada';
+        title.style.marginBottom = '12px';
+        title.style.fontSize = '1.2rem';
 
         const msg = document.createElement('p');
         msg.style.marginBottom = '18px';
         msg.style.lineHeight = '1.4';
-        msg.innerText = message;
+        msg.innerText = 'Você pode acompanhar a cobrança existente ou cancelá-la para tentar novamente com os dados atuais. Uma nova tentativa só será enviada depois da confirmação do cancelamento.';
 
         const actions = document.createElement('div');
         actions.style.display = 'flex';
-        actions.style.justifyContent = 'center';
+        actions.style.justifyContent = 'flex-end';
+        actions.style.flexWrap = 'wrap';
         actions.style.gap = '12px';
 
-        const btnCancel = document.createElement('button');
-        btnCancel.innerText = 'Cancelar';
-        btnCancel.style.padding = '10px 16px';
-        btnCancel.style.borderRadius = '8px';
-        btnCancel.style.border = '1px solid #444';
-        btnCancel.style.background = '#111';
-        btnCancel.style.color = '#fff';
-        btnCancel.style.cursor = 'pointer';
+        const finish = (choice) => {
+            document.removeEventListener('keydown', closeOnEscape);
+            if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+            resolve(choice);
+        };
+        const closeOnEscape = (event) => {
+            if (event.key === 'Escape') finish(null);
+        };
+        document.addEventListener('keydown', closeOnEscape);
 
-        const btnConfirm = document.createElement('button');
-        btnConfirm.innerText = 'Confirmar';
-        btnConfirm.style.padding = '10px 16px';
-        btnConfirm.style.borderRadius = '8px';
-        btnConfirm.style.border = 'none';
-        btnConfirm.style.background = '#9d4edd';
-        btnConfirm.style.color = '#fff';
-        btnConfirm.style.cursor = 'pointer';
+        const addAction = (label, value, background, border = 'none') => {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.innerText = label;
+            button.style.padding = '10px 16px';
+            button.style.borderRadius = '6px';
+            button.style.border = border;
+            button.style.background = background;
+            button.style.color = '#fff';
+            button.style.cursor = 'pointer';
+            button.addEventListener('click', () => finish(value));
+            actions.appendChild(button);
+        };
 
-        btnCancel.addEventListener('click', () => {
-            document.body.removeChild(overlay);
-            resolve(false);
+        addAction('Voltar', null, '#111', '1px solid #444');
+        addAction('Acompanhar cobrança', 'resume', '#176b48');
+        addAction('Cancelar e tentar novamente', 'replace', '#9d4edd');
+
+        overlay.addEventListener('click', (event) => {
+            if (event.target === overlay) finish(null);
         });
-
-        btnConfirm.addEventListener('click', () => {
-            document.body.removeChild(overlay);
-            resolve(true);
-        });
-
-        actions.appendChild(btnCancel);
-        actions.appendChild(btnConfirm);
+        box.appendChild(title);
         box.appendChild(msg);
         box.appendChild(actions);
         overlay.appendChild(box);
         document.body.appendChild(overlay);
+        actions.querySelector('button')?.focus();
     });
 }
 
@@ -381,11 +411,13 @@ document.querySelector('.checkout-form').addEventListener('submit', async (event
     submissionInProgress = true;
     const submitButton = document.querySelector('.btn-submit');
     submitButton.disabled = true;
+    submitButton.innerText = 'PROCESSANDO...';
+    setCheckoutFeedback('Preparando o pagamento...');
     try {
         await processCheckout();
     } catch (error) {
         console.error('Erro ao finalizar inscrição:', error);
-        alert(error.message || 'Não foi possível iniciar o pagamento.');
+        setCheckoutFeedback(error.message || 'Não foi possível iniciar o pagamento.', 'message');
     } finally {
         submissionInProgress = false;
         submitButton.disabled = false;
@@ -425,13 +457,48 @@ async function processCheckout() {
         cpf: document.getElementById('cpf').value,
         modality: document.getElementById('modalidade').value,
         paymentMethod: document.getElementById('pagamento').value,
+        requestId: createCheckoutRequestId(),
         // Captura o cupom, verificando se o elemento existe para evitar erros
         coupon: document.getElementById('input-cupom') ? document.getElementById('input-cupom').value : ''
     };
 
     if (!dadosBasicos.modality) return alert("Selecione a modalidade!");
 
-    // --- VALIDAÇÃO DO CUPOM ---
+    // Limpa intervalo anterior se existir
+    if (intervaloVerificacao) clearInterval(intervaloVerificacao);
+
+    // --- PRE-CHECK: identifica cobranças pendentes antes de enviar outro cartão ---
+    try {
+        const cpfClean = (dadosBasicos.cpf || '').replace(/\D/g, '');
+        if (cpfClean) {
+            const params = new URLSearchParams({ cpf: cpfClean, requestId: dadosBasicos.requestId });
+            const check = await fetch(`${API_BASE_URL}/api/enrollment/existing?${params}`);
+            if (!check.ok) throw new Error('Não foi possível verificar se há uma cobrança pendente.');
+
+            const info = await check.json();
+            if (info.exists && info.status === 'PENDING' && info.paymentId) {
+                const action = await showPendingPaymentModal();
+                if (!action) {
+                    setCheckoutFeedback('A cobrança pendente foi mantida. Nenhuma nova tentativa foi enviada.');
+                    return;
+                }
+
+                dadosBasicos.pendingPaymentAction = action;
+                if (action === 'resume') {
+                    dadosBasicos.coupon = '';
+                    setCheckoutFeedback('Consultando a cobrança existente...', 'status');
+                    await enviarParaBackend(dadosBasicos);
+                    return;
+                }
+            }
+        }
+    } catch (err) {
+        console.warn('Erro ao checar inscrição existente:', err.message);
+    setCheckoutFeedback((err.message || 'Não foi possível verificar a cobrança anterior. Tente novamente.') + checkoutReference(dadosBasicos.requestId), 'message');
+        return;
+    }
+
+    // --- VALIDAÇÃO DO CUPOM PARA UMA NOVA TENTATIVA ---
     const cupomDigitado = (dadosBasicos.coupon || '').trim().toUpperCase();
     if (cupomDigitado) {
         const couponData = await fetchCouponData(cupomDigitado);
@@ -441,34 +508,14 @@ async function processCheckout() {
         }
     }
 
-    // Limpa intervalo anterior se existir
-    if (intervaloVerificacao) clearInterval(intervaloVerificacao);
-
-    // --- PRE-CHECK: Verifica inscrição existente para avisar antes de trocar modalidade ---
-    try {
-        const cpfClean = (dadosBasicos.cpf || '').replace(/\D/g, '');
-        if (cpfClean) {
-            const check = await fetch(`${API_BASE_URL}/api/enrollment/existing?cpf=${cpfClean}`);
-            if (check.ok) {
-                const info = await check.json();
-                if (info.exists && info.status === 'PENDING' && info.paymentId) {
-                    const confirmMsg = 'Existe uma cobrança pendente. Se os dados desta tentativa forem diferentes, a cobrança anterior será cancelada antes de criar outra. Deseja continuar?';
-                    if (!(await showConfirmModal(confirmMsg))) return;
-                }
-            }
-        }
-    } catch (err) {
-        console.warn('Erro ao checar inscrição existente:', err.message);
-        // não bloqueia o fluxo
-    }
-
     // --- LÓGICA DO CARTÃO DE CRÉDITO ---
     if (dadosBasicos.paymentMethod === 'cartao') {
         clearTimeout(installmentRefreshTimer);
         await refreshCardInstallments();
         const installmentOption = document.getElementById('parcelas').selectedOptions[0];
         if (!paymentMethodId || !selectedCardBin || !installmentOption?.dataset.issuerId) {
-            return alert("Informe um cartão e aguarde a consulta das parcelas sem acréscimo.");
+            setCheckoutFeedback('Informe um cartão e aguarde a consulta das parcelas sem acréscimo.', 'message');
+            return;
         }
 
         try {
@@ -476,7 +523,7 @@ async function processCheckout() {
 
             // Valida formato da data antes de tentar processar
             if (!expiracao.includes('/') || expiracao.length !== 5) {
-                alert("Data de validade inválida. Digite todos os números.");
+                setCheckoutFeedback('Data de validade inválida. Digite todos os números.', 'message');
                 return;
             }
 
@@ -506,9 +553,8 @@ async function processCheckout() {
 
         } catch (error) {
             console.error("Erro no cartão:", error);
-            // Mensagem amigável para o usuário
             const msg = error.message || "Verifique número, validade e CVV.";
-            alert("Não foi possível processar o cartão: " + msg);
+            setCheckoutFeedback('Não foi possível processar o cartão: ' + msg, 'message');
         }
     }
     // --- LÓGICA DO PIX / BOLETO ---
@@ -519,14 +565,33 @@ async function processCheckout() {
 }
 
 // FUNÇÃO DE ENVIO PARA O SERVIDOR
-async function enviarParaBackend(payload) {
+async function enviarParaBackend(payload, pendingChoiceRetry = false) {
     try {
+        setCheckoutFeedback(
+            payload.pendingPaymentAction === 'resume'
+                ? 'Consultando a cobrança existente...'
+                : 'Enviando a tentativa de pagamento...'
+        );
         const response = await fetch(`${API_BASE_URL}/api/enrollment/register`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
         });
         const resultado = await response.json();
+
+        if (response.status === 409 && resultado.pendingActionRequired) {
+            if (pendingChoiceRetry) {
+                setCheckoutFeedback((resultado.error || 'A cobrança mudou de estado. Atualize a página e tente novamente.') + checkoutReference(resultado.requestId || payload.requestId), 'message');
+                return;
+            }
+            const action = await showPendingPaymentModal();
+            if (!action) {
+                setCheckoutFeedback('A cobrança pendente foi mantida. Nenhuma nova tentativa foi enviada.');
+                return;
+            }
+            payload.pendingPaymentAction = action;
+            return enviarParaBackend(payload, true);
+        }
 
         // 409 -> Já pago
         if (response.status === 409) {
@@ -535,12 +600,19 @@ async function enviarParaBackend(payload) {
                 window.location.href = "/";
                 return;
             }
-            alert(resultado.error || 'Usuário já possui inscrição paga.');
+            setCheckoutFeedback((resultado.error || 'Usuário já possui inscrição paga.') + checkoutReference(resultado.requestId || payload.requestId), 'message');
             return;
         }
 
         if (!response.ok) {
-            alert('Erro: ' + (resultado.error || 'Erro desconhecido'));
+            setCheckoutFeedback('Erro: ' + (resultado.error || 'Erro desconhecido') + checkoutReference(resultado.requestId || payload.requestId), 'message');
+            return;
+        }
+
+        if (resultado.status === 'approved') {
+            setCheckoutFeedback('Pagamento aprovado. Redirecionando para o curso...');
+            alert('Pagamento aprovado com sucesso! Bem-vindo(a) ao curso.');
+            window.location.href = '/';
             return;
         }
 
@@ -566,15 +638,17 @@ async function enviarParaBackend(payload) {
 
     } catch (error) {
         console.error(error);
-        alert('Erro de conexão com o servidor.');
+        setCheckoutFeedback('Não foi possível confirmar o resultado do pagamento. Não tente pagar novamente agora; aguarde a reconciliação ou contate o suporte.' + checkoutReference(payload.requestId), 'message');
     }
 }
 
 function mostrarStatusCartao(resultado) {
     const qrBox = document.querySelector('.qr-placeholder');
-    qrBox.textContent = `Pagamento no cartão ${resultado.status === 'approved' ? 'aprovado' : 'em processamento'}: ${resultado.status || 'aguardando confirmação'}.`;
+    const prefix = resultado.resume ? 'Cobrança anterior localizada. ' : '';
+    qrBox.textContent = `${prefix}Pagamento no cartão ${resultado.status === 'approved' ? 'aprovado' : 'em processamento'}: ${resultado.status || 'aguardando confirmação'}.`;
     qrBox.style.opacity = '1';
     qrBox.style.border = '2px solid #39ff14';
+    setCheckoutFeedback('A cobrança está sendo acompanhada no painel de status.' + checkoutReference(resultado.requestId), 'status');
 
     if (resultado.paymentId && resultado.status !== 'approved') {
         startPaymentPolling(resultado.paymentId);
@@ -613,7 +687,7 @@ function startPaymentPolling(paymentId) {
 }
 
 function mostrarPix(resultado) {
-    const { qrCodeBase64, qrCodeCopyPaste } = resultado.payment;
+    const { qrCodeBase64, qrCodeCopyPaste } = resultado.payment || {};
     const { paymentId, valor } = resultado;
     const qrBox = document.querySelector('.qr-placeholder');
 
@@ -627,6 +701,7 @@ function mostrarPix(resultado) {
     `;
     qrBox.style.opacity = "1";
     qrBox.style.border = "2px solid #39ff14";
+    setCheckoutFeedback('O pagamento Pix está disponível no painel de status.' + checkoutReference(resultado.requestId), 'status');
 
     startPaymentPolling(paymentId);
 }

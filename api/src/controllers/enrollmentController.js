@@ -10,6 +10,7 @@ import { applyCoupon, getBasePrice, normalizeCouponCode } from '../utils/payment
 import {
     cancelPendingPayment,
     hasExactPaymentTotal,
+    isPendingPaymentAction,
     isPendingPaymentStatus,
     isSamePaymentIntent,
     isTerminalPaymentStatus
@@ -87,6 +88,11 @@ function hashPaymentIdentifier(type, value) {
     return createHash('sha256').update(`${type}:${value}`).digest('hex');
 }
 
+function createCheckoutRequestId(value) {
+    const requestId = String(value || '').replace(/[^a-zA-Z0-9-]/g, '').slice(0, 64);
+    return requestId.length >= 8 ? requestId : randomUUID();
+}
+
 function getPaymentAttemptStatus(paymentStatus) {
     if (paymentStatus === 'approved') return 'APPROVED';
     if (isPendingPaymentStatus(paymentStatus)) return 'PENDING';
@@ -124,8 +130,9 @@ async function processEnrollment(req, res, database, postCommitActions, paymentO
     try {
         const {
             name, email, cpf, phone, modality, paymentMethod, installments,
-            token, paymentMethodId, cardBin, issuerId, coupon
+            token, paymentMethodId, cardBin, issuerId, coupon, pendingPaymentAction
         } = req.body;
+        const requestId = req.checkoutRequestId || createCheckoutRequestId(req.body.requestId);
 
         if (!name || !email || !cpf || !phone) {
             return res.status(400).json({ error: 'Informe nome, e-mail, CPF e telefone.' });
@@ -135,6 +142,9 @@ async function processEnrollment(req, res, database, postCommitActions, paymentO
         }
         if (!['cartao', 'pix'].includes(paymentMethod)) {
             return res.status(400).json({ error: 'Forma de pagamento inválida.' });
+        }
+        if (pendingPaymentAction && !isPendingPaymentAction(pendingPaymentAction)) {
+            return res.status(400).json({ error: 'Ação para cobrança pendente inválida.' });
         }
 
         const amount = await calcularValorCobrado(modality, coupon, database);
@@ -146,7 +156,7 @@ async function processEnrollment(req, res, database, postCommitActions, paymentO
         const payment = new Payment(client);
         let selectedInstallment = null;
 
-        if (paymentMethod === 'cartao') {
+        if (paymentMethod === 'cartao' && pendingPaymentAction !== 'resume') {
             const count = Number(installments);
             const issuer = String(issuerId || '');
             const bin = String(cardBin || '');
@@ -250,19 +260,53 @@ async function processEnrollment(req, res, database, postCommitActions, paymentO
                     (paymentMethod !== 'cartao' ||
                         hasExactPaymentTotal(existingPayment, amount, false));
 
-                if (sameIntent) {
+                if (pendingPaymentAction === 'resume') {
+                    const previousAttempt = await database.paymentAttempt.findFirst({
+                        where: { paymentId: alunoExistente.paymentId },
+                        orderBy: { createdAt: 'desc' }
+                    });
+                    const previousPaymentMethod = previousAttempt?.paymentMethod ||
+                        (existingPayment.payment_type_id === 'credit_card' ? 'cartao' : 'pix');
+                    console.info('[createEnrollment] Cobrança pendente retomada:', {
+                        requestId,
+                        decision: 'resume',
+                        sameIntent,
+                        paymentStatus: existingPayment.status
+                    });
                     return res.status(200).json({
                         resume: true,
                         paymentId: alunoExistente.paymentId,
                         status: existingPayment.status,
-                        valor: amount,
-                        paymentMethod,
+                        statusDetail: existingPayment.status_detail,
+                        valor: existingPayment.transaction_amount ?? amount,
+                        paymentMethod: previousPaymentMethod,
                         payment: {
                             qrCodeBase64: existingPayment.point_of_interaction?.transaction_data?.qr_code_base64,
                             qrCodeCopyPaste: existingPayment.point_of_interaction?.transaction_data?.qr_code
                         }
                     });
                 }
+
+                if (pendingPaymentAction !== 'replace') {
+                    console.info('[createEnrollment] Escolha necessária para cobrança pendente:', {
+                        requestId,
+                        decision: 'choice_required',
+                        sameIntent,
+                        paymentStatus: existingPayment.status
+                    });
+                    return res.status(409).json({
+                        pendingActionRequired: true,
+                        status: existingPayment.status,
+                        error: 'Existe uma cobrança pendente. Escolha se deseja acompanhá-la ou cancelá-la para tentar novamente.'
+                    });
+                }
+
+                console.info('[createEnrollment] Substituindo cobrança pendente:', {
+                    requestId,
+                    decision: 'replace',
+                    sameIntent,
+                    paymentStatus: existingPayment.status
+                });
 
                 try {
                     await cancelPendingPayment(payment, alunoExistente.paymentId);
@@ -286,6 +330,12 @@ async function processEnrollment(req, res, database, postCommitActions, paymentO
                     data: { status: getPaymentAttemptStatus(existingPayment.status) }
                 });
             }
+        }
+
+        if (pendingPaymentAction === 'resume') {
+            return res.status(409).json({
+                error: 'A cobrança não está mais pendente. Atualize a página antes de tentar novamente.'
+            });
         }
 
         const activeAttempts = await database.paymentAttempt.findMany({
@@ -335,6 +385,11 @@ async function processEnrollment(req, res, database, postCommitActions, paymentO
                     }
                 });
 
+            console.info('[createEnrollment] Recuperando tentativa não resolvida:', {
+                requestId,
+                attemptId: attempt.id,
+                previousStatus: attempt.status
+            });
             paymentOperation.value = { attempt, enrollment, recover: true };
             return;
         } else {
@@ -392,6 +447,10 @@ async function processEnrollment(req, res, database, postCommitActions, paymentO
                     externalReference: paymentData.external_reference,
                     status: 'PROCESSING'
                 }
+            });
+            console.info('[createEnrollment] Nova tentativa criada:', {
+                requestId,
+                attemptId: attempt.id
             });
             paymentOperation.value = { attempt, enrollment, paymentData, recover: false };
             return;
@@ -564,6 +623,8 @@ async function completePaymentAttempt(operation, postCommitActions) {
 }
 
 export const createEnrollment = async (req, res) => {
+    const requestId = createCheckoutRequestId(req.body?.requestId);
+    req.checkoutRequestId = requestId;
     const { email, cpf } = req.body || {};
     if (!email || !cpf) return processEnrollment(req, res, prisma);
 
@@ -594,12 +655,15 @@ export const createEnrollment = async (req, res) => {
         );
     } catch (error) {
         if (error instanceof PaymentLockUnavailableError) {
+            console.warn('[createEnrollment] Bloqueio de pagamento ocupado:', { requestId });
             return res.status(409).json({
+                requestId,
                 error: 'Outra tentativa de pagamento está em andamento. Aguarde e tente novamente.'
             });
         }
         console.error('[createEnrollment] Falha ao proteger a tentativa de pagamento:', error.code || error.message);
         return res.status(503).json({
+            requestId,
             error: 'Não foi possível iniciar a tentativa de pagamento com segurança. Tente novamente.'
         });
     }
@@ -620,6 +684,17 @@ export const createEnrollment = async (req, res) => {
             }
         }
     }
+
+    if (responseBody && typeof responseBody === 'object') {
+        responseBody.requestId = requestId;
+    }
+
+    console.info('[createEnrollment] Checkout concluído:', {
+        requestId,
+        outcome: responseBody?.resume ? 'resumed' : paymentOperation.value ? 'processed' : 'no_payment_operation',
+        httpStatus: responseStatus,
+        paymentStatus: responseBody?.status || null
+    });
 
     return res.status(responseStatus).json(responseBody);
 };
@@ -718,6 +793,7 @@ export const checkPaymentStatus = async (req, res) => {
 export const getExistingEnrollment = async (req, res) => {
     try {
         const { cpf, email } = req.query;
+        const requestId = createCheckoutRequestId(req.query.requestId);
         if (!cpf && !email) return res.status(400).json({ error: 'cpf or email required' });
 
         const cpfLimpo = cpf ? String(cpf).replace(/\D/g, '') : undefined;
@@ -726,7 +802,20 @@ export const getExistingEnrollment = async (req, res) => {
             where: { OR: [{ email: email || undefined }, { cpf: cpfLimpo || undefined }] }
         });
 
-        if (!found) return res.json({ exists: false });
+        if (!found) {
+            console.info('[getExistingEnrollment] Consulta concluída:', {
+                requestId,
+                exists: false
+            });
+            return res.json({ exists: false });
+        }
+
+        console.info('[getExistingEnrollment] Consulta concluída:', {
+            requestId,
+            exists: true,
+            status: found.status,
+            hasPaymentId: Boolean(found.paymentId)
+        });
 
         return res.json({
             exists: true,
