@@ -546,6 +546,13 @@ nav {
     color: var(--color-white);
 }
 
+.price-fee-note {
+    display: block;
+    margin-top: 2px;
+    font-size: 0.7rem;
+    color: rgba(224, 224, 224, 0.55);
+}
+
 .pricing-features {
     text-align: left;
     margin: 30px 0;

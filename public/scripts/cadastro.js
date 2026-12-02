@@ -34,7 +34,7 @@ function setCheckoutFeedback(message, scrollTarget = null) {
 
 // --- PREÇOS LOCAIS (mesmas regras do backend) ---
 const FRONT_PRECOS = {
-    TIER_4: { COM: 999.90, SEM: 559.90 }
+    TIER_4: { COM: 999.90, SEM: 609.90 }
 };
 
 function calcularPrecoFrontend(modality) {

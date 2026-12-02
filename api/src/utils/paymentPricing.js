@@ -1,6 +1,6 @@
 export const COURSE_PRICES = Object.freeze({
     COM_MATERIAL: 999.90,
-    SEM_MATERIAL: 559.90
+    SEM_MATERIAL: 609.90
 });
 
 export function normalizeCouponCode(code) {
