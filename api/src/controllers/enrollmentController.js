@@ -262,6 +262,7 @@ async function processEnrollment(req, res, database, postCommitActions, paymentO
                     postCommitActions.push({
                         email: alunoExistente.email,
                         name: alunoExistente.name,
+                        cpf: alunoExistente.cpf,
                         failRequestOnError: true
                     });
                     return res.status(200).json({ status: 'approved', message: 'Pagamento anterior já aprovado.' });
@@ -608,6 +609,7 @@ async function completePaymentAttempt(operation, postCommitActions) {
             postCommitActions.push({
                 email: enrollment.email,
                 name: enrollment.name,
+                cpf: enrollment.cpf,
                 failRequestOnError: false
             });
         }
@@ -733,13 +735,21 @@ export const createEnrollment = async (req, res) => {
     }
 
     for (const action of postCommitActions) {
+        let emailError = null;
         try {
             await sendWelcomeEmail(action.email, action.name);
         } catch (error) {
             console.error('[createEnrollment] Pagamento aprovado, mas o e-mail não foi enviado:', error.message);
-            if (action.failRequestOnError) {
-                return res.status(500).json({ error: error.message || 'Erro ao enviar e-mail de boas-vindas.' });
-            }
+            emailError = error;
+        }
+        try {
+            await sendCredentialsEmail(action.email, action.name, action.cpf);
+        } catch (error) {
+            console.error('[createEnrollment] Pagamento aprovado, mas o e-mail de credenciais não foi enviado:', error.message);
+            emailError ||= error;
+        }
+        if (emailError && action.failRequestOnError) {
+            return res.status(500).json({ error: emailError.message || 'Erro ao enviar e-mail de confirmação.' });
         }
     }
 
@@ -852,6 +862,11 @@ export const checkPaymentStatus = async (req, res) => {
             await sendWelcomeEmail(enrollment.email, enrollment.name);
         } catch (error) {
             console.error('[checkPaymentStatus] Pagamento aprovado, mas o e-mail não foi enviado:', error.message);
+        }
+        try {
+            await sendCredentialsEmail(enrollment.email, enrollment.name, enrollment.cpf);
+        } catch (error) {
+            console.error('[checkPaymentStatus] Pagamento aprovado, mas o e-mail de credenciais não foi enviado:', error.message);
         }
 
         return res.json({ requestId, status: 'approved', statusDetail: null, message: 'Matrícula confirmada.' });
