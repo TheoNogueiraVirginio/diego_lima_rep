@@ -13,6 +13,7 @@ export const requireAuth = async (req, res, next) => {
 
     const user = await prisma.enrollment.findUnique({ where: { id: payload.id } });
     if (!user) return res.status(401).json({ error: 'Unauthorized' });
+    if (user.status === 'INACTIVE') return res.status(403).json({ error: 'Inactive enrollment' });
 
     req.enrollment = user;
     next();

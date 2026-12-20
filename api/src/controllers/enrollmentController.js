@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { MercadoPagoConfig, Payment, PaymentRefund } from 'mercadopago';
 // Imports fs/path removed
 
@@ -47,6 +47,29 @@ const client = new MercadoPagoConfig({
     accessToken: process.env.MP_ACCESS_TOKEN,
     options: { timeout: 5000 }
 });
+
+async function activateForCurrentSeason(enrollmentId, paymentId) {
+    await prisma.enrollment.update({
+        where: { id: enrollmentId },
+        data: { status: 'PAID', paymentId }
+    });
+
+    const currentSeason = await prisma.season.findUnique({ where: { name: '2027' } });
+    if (!currentSeason) {
+        throw new Error('Temporada atual 2027 nao esta cadastrada.');
+    }
+
+    await prisma.enrollmentSeason.upsert({
+        where: {
+            enrollmentId_seasonId: {
+                enrollmentId,
+                seasonId: currentSeason.id
+            }
+        },
+        update: {},
+        create: { enrollmentId, seasonId: currentSeason.id }
+    });
+}
 
 async function calcularValorCobrado(modality, couponCode, database = prisma) {
     const basePrice = getBasePrice(modality);
@@ -251,10 +274,7 @@ async function processEnrollment(req, res, database, postCommitActions, paymentO
                         });
                     }
                 } else {
-                    await database.enrollment.update({
-                        where: { id: alunoExistente.id },
-                        data: { status: 'PAID' }
-                    });
+                    await activateForCurrentSeason(alunoExistente.id, alunoExistente.paymentId);
                     await database.paymentAttempt.updateMany({
                         where: { paymentId: alunoExistente.paymentId },
                         data: { status: 'APPROVED' }
@@ -598,10 +618,7 @@ async function completePaymentAttempt(operation, postCommitActions) {
         }
 
         if (mpResponse.status === 'approved') {
-            await prisma.enrollment.update({
-                where: { id: enrollment.id },
-                data: { status: 'PAID' }
-            });
+            await activateForCurrentSeason(enrollment.id, mpResponse.id.toString());
             await prisma.paymentAttempt.update({
                 where: { id: attempt.id },
                 data: { status: 'APPROVED' }
@@ -854,10 +871,7 @@ export const checkPaymentStatus = async (req, res) => {
             return res.json({ requestId, status: 'approved', statusDetail: null, message: 'Pagamento já processado.' });
         }
 
-        await prisma.enrollment.update({
-            where: { id: enrollment.id },
-            data: { status: 'PAID' }
-        });
+        await activateForCurrentSeason(enrollment.id, id);
         try {
             await sendWelcomeEmail(enrollment.email, enrollment.name);
         } catch (error) {
@@ -885,6 +899,58 @@ export const checkPaymentStatus = async (req, res) => {
 };
 
 //no cadastro, verifica se já existe inscrição com cpf ou email
+export const mercadoPagoWebhook = async (req, res) => {
+    try {
+        const webhookSecret = process.env.MP_WEBHOOK_SECRET;
+        if (!webhookSecret) {
+            console.error('[mercadoPagoWebhook] MP_WEBHOOK_SECRET nao configurado.');
+            return res.status(503).json({ error: 'Webhook nao configurado.' });
+        }
+
+        const signatureHeader = req.get('x-signature') || '';
+        const requestId = req.get('x-request-id') || '';
+        const paymentId = req.body?.data?.id?.toString();
+        if (!paymentId) return res.status(400).json({ error: 'Payment ID ausente.' });
+
+        const signatureParts = Object.fromEntries(
+            signatureHeader.split(',').map((part) => {
+                const [key, value] = part.trim().split('=');
+                return [key, value];
+            }).filter(([key, value]) => key && value)
+        );
+        const ts = signatureParts.ts;
+        const signature = signatureParts.v1;
+        if (!ts || !signature) return res.status(401).json({ error: 'Assinatura ausente.' });
+
+        const manifest = `id:${paymentId};request-id:${requestId};ts:${ts};`;
+        const expected = createHmac('sha256', webhookSecret).update(manifest).digest('hex');
+        if (expected.length !== signature.length ||
+            !timingSafeEqual(Buffer.from(expected), Buffer.from(signature))) {
+            return res.status(401).json({ error: 'Assinatura invalida.' });
+        }
+
+        const paymentInfo = await new Payment(client).get({ id: paymentId });
+        let enrollment = await prisma.enrollment.findFirst({ where: { paymentId } });
+        if (!enrollment && paymentInfo.metadata?.alunoId) {
+            enrollment = await prisma.enrollment.findUnique({ where: { id: paymentInfo.metadata.alunoId } });
+        }
+
+        if (paymentInfo.status === 'approved' && enrollment) {
+            const statusChanged = !['PAID', 'ADMIN'].includes(enrollment.status);
+            await activateForCurrentSeason(enrollment.id, paymentId);
+            if (statusChanged) {
+                await sendWelcomeEmail(enrollment.email, enrollment.name);
+                await sendCredentialsEmail(enrollment.email, enrollment.name, enrollment.cpf);
+            }
+        }
+
+        return res.status(200).json({ received: true });
+    } catch (error) {
+        console.error('[mercadoPagoWebhook] Erro:', error.message);
+        return res.status(500).json({ error: 'Erro ao processar webhook.' });
+    }
+};
+
 export const getExistingEnrollment = async (req, res) => {
     try {
         const { cpf, email } = req.query;
@@ -946,7 +1012,10 @@ export const verifyLogin = async (req, res) => {
         if (user.cpf !== passLimpo) {
             return res.status(401).json({ error: "Senha incorreta." });
         };
-                
+
+        if (user.status === 'INACTIVE') {
+            return res.status(403).json({ error: "Seu acesso foi encerrado nesta temporada. Efetue uma nova compra para reativar." });
+        }
         if (!user.status || !['PAID','ADMIN'].includes(user.status)) {
             return res.status(403).json({ error: "Seu pagamento ainda não foi confirmado." });
         }

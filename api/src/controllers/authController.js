@@ -2,6 +2,7 @@ import bcrypt from 'bcrypt';
 import prisma from '../db.js';
 import { signAccess, signRefresh, ACCESS_EXPIRES, REFRESH_EXPIRES } from '../utils/jwt.js';
 import crypto from 'crypto';
+import jwt from 'jsonwebtoken';
 
 function hashToken(token) {
   return crypto.createHash('sha256').update(token).digest('hex');
@@ -45,6 +46,7 @@ export const login = async (req, res) => {
     if (!ok) return res.status(401).json({ error: 'Senha incorreta.' });
 
     // Allow ADMIN users to login as equivalent to PAID
+    if (user.status === 'INACTIVE') return res.status(403).json({ error: 'Seu acesso foi encerrado nesta temporada. Efetue uma nova compra para reativar.' });
     if (!['PAID','ADMIN'].includes(user.status)) return res.status(403).json({ error: 'Seu pagamento ainda não foi confirmado.' });
 
     // Atualizar Último Acesso
@@ -133,9 +135,17 @@ export const refresh = async (req, res) => {
   try {
     const token = req.cookies?.refreshToken;
     if (!token) return res.status(401).json({ error: 'No refresh token' });
-    const jwt = require('jsonwebtoken');
     const payload = jwt.verify(token, process.env.JWT_SECRET || 'dev-secret');
     if (!payload?.id) return res.status(401).json({ error: 'Invalid token' });
+
+    const currentUser = await prisma.enrollment.findUnique({ where: { id: payload.id } });
+    if (!currentUser || currentUser.status === 'INACTIVE') {
+      await prisma.refreshToken.updateMany({ where: { enrollmentId: payload.id, revoked: false }, data: { revoked: true } });
+      return res.status(403).json({ error: 'Seu acesso foi encerrado nesta temporada.' });
+    }
+    if (!['PAID','ADMIN'].includes(currentUser.status)) {
+      return res.status(403).json({ error: 'Seu pagamento ainda não foi confirmado.' });
+    }
 
     // Validate refresh token record
     const tokenHash = hashToken(token);
