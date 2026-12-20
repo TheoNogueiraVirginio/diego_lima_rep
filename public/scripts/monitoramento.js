@@ -19,7 +19,9 @@ document.addEventListener('DOMContentLoaded', ()=>{
   const currentSearch = searchInput ? searchInput.value : '';
   const currentCourse = getCourseValue();
   const currentClass = getClassValue();
-  fetchPaidStudents(currentSearch || '', currentCourse || '', currentClass || '');
+  const currentSeason = getSeasonValue();
+  fetchSeasons();
+  fetchPaidStudents(currentSearch || '', currentCourse || '', currentClass || '', currentSeason || '');
   fetchEnrollmentSummary();
   fetchCommentsForDashboard();
 
@@ -29,7 +31,8 @@ document.addEventListener('DOMContentLoaded', ()=>{
       const q = e.target.value || '';
       const mod = getCourseValue();
       const cls = getClassValue();
-      fetchPaidStudents(q, mod, cls);
+      const season = getSeasonValue();
+      fetchPaidStudents(q, mod, cls, season);
     }, 300));
   }
 
@@ -312,18 +315,19 @@ function getLessonName(lessonId) {
   return null;
 }
 
-async function fetchPaidStudents(q = '', modality = '', classDay = ''){
+async function fetchPaidStudents(q = '', modality = '', classDay = '', seasonId = ''){
   const debugElId = 'studentsDebug';
   try{
     const params = new URLSearchParams();
     if (q) params.set('q', q);
     if (modality) params.set('modality', modality);
     if (classDay) params.set('classDay', classDay);
+    if (seasonId) params.set('seasonId', seasonId);
     const url = '/api/enrollment/paid' + (params.toString() ? '?' + params.toString() : '');
     const res = await fetch(url);
     const tbody = document.getElementById('studentsBody');
     const debugContainer = getOrCreateDebugContainer();
-    debugContainer.textContent = `HTTP ${res.status} ${res.statusText}  q=${q} modality=${modality} classDay=${classDay}`;
+    debugContainer.textContent = `HTTP ${res.status} ${res.statusText}  q=${q} modality=${modality} classDay=${classDay} seasonId=${seasonId}`;
 
     let students = [];
     try { students = await res.json(); } catch(e) { console.error('Erro ao parsear JSON', e); debugContainer.textContent += '\nJSON parse error'; }
@@ -380,6 +384,51 @@ function getClassValue(){
   return cs.value || '';
 }
 
+function getSeasonValue(){
+  const cs = document.getElementById('seasonFilter');
+  if (!cs) return '';
+  return cs.getAttribute('data-value') || '';
+}
+
+async function fetchSeasons(){
+  try {
+    const res = await fetch('/api/enrollment/seasons');
+    if (!res.ok) return;
+    const seasons = await res.json();
+    const seasonSelect = document.getElementById('seasonFilter');
+    const options = seasonSelect?.querySelector('.cs-options');
+    if (!options || !Array.isArray(seasons)) return;
+
+    options.innerHTML = '<li data-value="">Todas</li>';
+    seasons
+      .sort((a, b) => Number(b.name) - Number(a.name))
+      .forEach((season) => {
+        const li = document.createElement('li');
+        li.setAttribute('data-value', season.id);
+        li.textContent = `Temporada ${season.name}`;
+        options.appendChild(li);
+      });
+
+    const label = seasonSelect.querySelector('.cs-label');
+    seasonSelect.querySelectorAll('.cs-options li').forEach((li) => {
+      li.addEventListener('click', (event) => {
+        event.stopPropagation();
+        const val = li.getAttribute('data-value') || '';
+        seasonSelect.setAttribute('data-value', val);
+        label.textContent = val ? li.textContent : 'Temporada: Todas';
+        seasonSelect.classList.remove('open');
+
+        const q = document.getElementById('studentSearch')?.value || '';
+        const mod = getCourseValue();
+        const cls = getClassValue();
+        fetchPaidStudents(q, mod, cls, val);
+      });
+    });
+  } catch (error) {
+    console.warn('Erro ao carregar temporadas:', error.message);
+  }
+}
+
 function initCustomSelect(){
   const customSelects = document.querySelectorAll('.custom-select');
   
@@ -403,7 +452,8 @@ function initCustomSelect(){
         const q = document.getElementById('studentSearch')?.value || '';
         const mod = getCourseValue();
         const cls = getClassValue();
-        fetchPaidStudents(q, mod, cls);
+        const season = getSeasonValue();
+        fetchPaidStudents(q, mod, cls, season);
       });
     });
 

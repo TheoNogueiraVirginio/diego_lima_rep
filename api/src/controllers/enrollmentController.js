@@ -107,6 +107,19 @@ export const getInstallments = async (req, res) => {
     }
 };
 
+export const listSeasons = async (req, res) => {
+    try {
+        const seasons = await prisma.season.findMany({
+            orderBy: { name: 'desc' },
+            select: { id: true, name: true, startDate: true, endDate: true }
+        });
+        return res.json(seasons);
+    } catch (err) {
+        console.error('[listSeasons] Erro:', err);
+        return res.status(500).json({ error: 'Erro ao buscar temporadas' });
+    }
+};
+
 function cents(amount) {
     return Math.round(Number(amount) * 100);
 }
@@ -1068,9 +1081,18 @@ export const listPaidEnrollments = async (req, res) => {
         const q = req.query.q ? String(req.query.q).trim() : '';
         const modality = req.query.modality ? String(req.query.modality).trim() : '';
         const classDay = req.query.classDay ? String(req.query.classDay).trim() : '';
+        const seasonId = req.query.seasonId ? String(req.query.seasonId).trim() : '';
 
-        // Base: sempre filtrar por status PAID ou ADMIN
-        let whereClause = { status: { in: ['PAID','ADMIN'] } };
+        // Sem filtro de temporada, mantemos a listagem administrativa atual de ativos.
+        // Com temporada selecionada, incluimos todos os alunos vinculados ao ciclo,
+        // inclusive os que estão INACTIVE.
+        let whereClause = seasonId
+            ? {
+                seasonMemberships: {
+                    some: { seasonId }
+                }
+            }
+            : { status: { in: ['PAID','ADMIN'] } };
 
         // Se houver busca por nome, adicionar OR
         if (q) {
@@ -1104,7 +1126,8 @@ export const listPaidEnrollments = async (req, res) => {
                 amount: true,
                 createdAt: true,
                 lastAccess: true,
-                classDay: true
+                classDay: true,
+                status: true
             }
         });
 
