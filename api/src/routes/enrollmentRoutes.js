@@ -22,5 +22,4 @@ router.post("/webhook/mercadopago", mercadoPagoWebhook);
 //LOGIN
 router.post("/login", verifyLogin);
 
-
 export default router; 
